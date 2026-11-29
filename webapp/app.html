@@ -146,6 +146,7 @@
             margin-right: 10px;
         }
         .file-input::file-selector-button:hover { background: #1d4ed8; }
+        .send-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .lottery-btn {
             transition: transform 0.2s ease, box-shadow 0.2s ease;
             box-shadow: 0 10px 15px -3px rgba(0,0,0,0.3);
@@ -655,6 +656,25 @@
 <!-- MODAL para admin (genérico) -->
 <div id="adminModal" class="modal hidden" onclick="if(event.target===this) this.classList.add('hidden')">
     <div class="modal-content" id="modalBody"></div>
+</div>
+
+<!-- MODAL propio para enviar mensaje/archivos (no reutiliza modalBody) -->
+<div id="sendMsgModal" class="modal hidden" onclick="if(event.target===this) closeSendMsgModal()">
+    <div class="modal-content" style="padding-top:22px;">
+        <div class="flex items-center justify-between gap-3 mb-4">
+            <h3 id="sendMsgTitle" class="text-lg font-bold text-white"></h3>
+            <button onclick="closeSendMsgModal()" class="bg-red-600 px-3 py-1 rounded-lg text-xs" style="color:#fff;">✕ Cerrar</button>
+        </div>
+        <textarea id="sendMsgText" rows="3" placeholder="Mensaje (opcional si adjuntas archivos)" class="file-input mb-3"></textarea>
+        <button type="button" onclick="document.getElementById('sendMsgFiles').click()" class="w-full bg-cyan-700 py-2 rounded-xl font-bold mb-2" style="color:#fff;">📎 Adjuntar archivos</button>
+        <input type="file" id="sendMsgFiles" multiple class="hidden" onchange="onSendFilesSelected(event)">
+        <div id="sendMsgFileList" class="space-y-1 mb-3"></div>
+        <p class="text-xs text-gray-400 mb-3">Máximo 5 archivos · 20 MB por archivo · 50 MB en total.</p>
+        <div class="flex gap-3">
+            <button type="button" onclick="closeSendMsgModal()" class="flex-1 bg-gray-600 py-2 rounded-lg">Cancelar</button>
+            <button type="button" id="sendMsgSubmit" onclick="submitDirectMessage()" class="flex-1 bg-blue-600 py-2 rounded-lg font-bold">📨 Enviar</button>
+        </div>
+    </div>
 </div>
 
 <!-- MODAL para confirmar descartar edición -->
@@ -6142,6 +6162,9 @@ Varios por línea: 17x32 17x62 32x62 con 3 CUP<br>`;
             const unmuteButtonHtml = supportMuted
                 ? `<button id="unmuteUserBtn" onclick="desilenciarSoporte(${telegramId})" class="w-full bg-cyan-700 py-3 rounded-xl mt-2 font-bold">🔊 Desilenciar usuario</button>`
                 : '';
+            // El nombre se guarda como dato, nunca se interpola en un onclick
+            // (escapeHTML no cubre comillas simples, p. ej. O'Brien).
+            window._sendTarget = { id: telegramId, name };
             modalBody.innerHTML = `
                 <h4 class="text-xl font-bold mb-4">Editar saldo de ${escapeHTML(name)} (ID: ${telegramId})</h4>
                 ${isBanned ? `<p class="text-red-400 font-bold mb-3">🚫 Este usuario está BANEADO</p>${bannedAt ? `<p class="text-white text-sm mb-3">🚫 Baneado: ${bannedAt}</p>` : ''}` : ''}
@@ -6183,7 +6206,7 @@ Varios por línea: 17x32 17x62 32x62 con 3 CUP<br>`;
                 </div>
                 <button id="saveBalanceBtn" onclick="saveBalanceEdit(${telegramId})" class="w-full bg-green-600 py-3 rounded-xl mt-4 font-bold">💾 Guardar cambios</button>
                 ${unmuteButtonHtml}
-                ${!username ? `<button onclick="sendDirectMessage(${telegramId}, '${escapeHTML(name)}')" class="w-full bg-blue-600 py-3 rounded-xl mt-2 font-bold">📨 Enviar mensaje por ID</button>` : ''}
+                ${!username ? `<button onclick="sendDirectMessage()" class="w-full bg-blue-600 py-3 rounded-xl mt-2 font-bold">📨 Enviar mensaje por ID</button>` : ''}
                 ${banButtonHtml}
                 ${showDeleteButton ? `<button id="resetUserBtn" onclick="reiniciarUsuario(${telegramId})" class="w-full bg-yellow-700 py-3 rounded-xl mt-2 font-bold">🗑 Eliminar usuario</button>` : ''}
                 <button onclick="document.getElementById('adminModal').classList.add('hidden')" class="w-full bg-gray-600 py-2 rounded-lg mt-2">Cancelar</button>
@@ -6202,25 +6225,213 @@ Varios por línea: 17x32 17x62 32x62 con 3 CUP<br>`;
             }
         };
 
-        window.sendDirectMessage = async (telegramId, name) => {
-            const message = prompt(`Escribe el mensaje que deseas enviar a ${name} (ID: ${telegramId}):`);
-            if (!message || !message.trim()) return;
+        // ----- Modal propio para enviar mensaje y/o archivos por ID -----
+        const MAX_SEND_FILES = 5;
+        const MAX_SEND_FILE_BYTES = 20 * 1024 * 1024;
+        const MAX_SEND_TOTAL_BYTES = 50 * 1024 * 1024;
+        const SEND_STATUS_ERRORS = {
+            400: 'Datos inválidos o mensaje demasiado largo',
+            401: 'Firma de Telegram inválida',
+            403: 'No tienes permisos o el usuario no recibe mensajes',
+            413: 'Los archivos superan los límites permitidos',
+            429: 'Telegram limitó el envío. Inténtalo de nuevo en unos segundos',
+            502: 'No se pudo completar el envío',
+            503: 'Bot no disponible'
+        };
+        let sendChosenFiles = [];
+
+        function formatSendFileSize(bytes) {
+            if (bytes < 1024) return `${bytes} B`;
+            if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+            return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        }
+
+        // iziToast renderiza `message` como HTML: escapar todo lo que venga del
+        // servidor o del nombre de archivo antes de concatenarlo.
+        function buildSendPartialMessage(data, serverError, hadMessage) {
+            const detail = (data.results || [])
+                .filter(r => !r.ok)
+                .map(r => `${escapeHTML(r.filename || `#${r.index + 1}`)}: ${escapeHTML(r.error || 'falló')}`)
+                .join('; ');
+            let message = `⚠️ Envío parcial: ${data.sent || 0} enviados, ${data.failed || 0} fallidos, ${data.skipped || 0} omitidos`;
+            if (detail) message += `. ${detail}`;
+            if (hadMessage && data.textSent === false) message += '. El mensaje de texto no se pudo enviar';
+            if (serverError) message += `. ${escapeHTML(serverError)}`;
+            return message;
+        }
+
+        function renderSendFileList() {
+            const list = document.getElementById('sendMsgFileList');
+            if (!list) return;
+            list.innerHTML = '';
+            sendChosenFiles.forEach((file, index) => {
+                const row = document.createElement('div');
+                row.className = 'flex items-center justify-between gap-2 bg-gray-700 rounded-lg px-3 py-2';
+                const info = document.createElement('span');
+                info.className = 'send-file-name text-sm text-white';
+                info.textContent = `${index + 1}. ${file.name} (${formatSendFileSize(file.size)})`;
+                info.title = file.name;
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'bg-red-600 px-2 py-1 rounded-lg text-xs';
+                remove.textContent = 'Quitar';
+                remove.onclick = () => { sendChosenFiles.splice(index, 1); renderSendFileList(); };
+                row.appendChild(info);
+                row.appendChild(remove);
+                list.appendChild(row);
+            });
+        }
+
+        window.closeSendMsgModal = () => {
+            const modal = document.getElementById('sendMsgModal');
+            if (modal) modal.classList.add('hidden');
+            const input = document.getElementById('sendMsgFiles');
+            if (input) input.value = '';
+            sendChosenFiles = [];
+            renderSendFileList();
+        };
+
+        window.sendDirectMessage = () => {
+            const target = window._sendTarget;
+            if (!target || !target.id) return;
+            const title = document.getElementById('sendMsgTitle');
+            // textContent evita problemas con comillas simples en el nombre.
+            title.textContent = `Enviar mensaje a ${target.name} (ID: ${target.id})`;
+            document.getElementById('sendMsgText').value = '';
+            const input = document.getElementById('sendMsgFiles');
+            if (input) input.value = '';
+            sendChosenFiles = [];
+            renderSendFileList();
+            const btn = document.getElementById('sendMsgSubmit');
+            btn.disabled = false;
+            btn.innerHTML = '📨 Enviar';
+            document.getElementById('sendMsgModal').classList.remove('hidden');
+            setTimeout(() => document.getElementById('sendMsgText').focus(), 0);
+        };
+
+        window.onSendFilesSelected = (event) => {
+            const input = event.target;
+            const incoming = Array.from(input.files || []);
+            input.value = ''; // permite volver a elegir el mismo archivo
+            if (!incoming.length) return;
+
+            if (sendChosenFiles.length + incoming.length > MAX_SEND_FILES) {
+                iziToast.warning({ message: `Máximo ${MAX_SEND_FILES} archivos por envío` });
+                return;
+            }
+            const tooBig = incoming.find(f => f.size > MAX_SEND_FILE_BYTES);
+            if (tooBig) {
+                iziToast.warning({ message: `El archivo "${escapeHTML(tooBig.name)}" supera el límite de 20 MB` });
+                return;
+            }
+            const currentTotal = sendChosenFiles.reduce((sum, f) => sum + f.size, 0);
+            const incomingTotal = incoming.reduce((sum, f) => sum + f.size, 0);
+            if (currentTotal + incomingTotal > MAX_SEND_TOTAL_BYTES) {
+                iziToast.warning({ message: 'El total de archivos supera el límite de 50 MB' });
+                return;
+            }
+            sendChosenFiles = sendChosenFiles.concat(incoming);
+            renderSendFileList();
+        };
+
+        window.submitDirectMessage = async () => {
+            const target = window._sendTarget;
+            if (!target || !target.id) return;
+            const btn = document.getElementById('sendMsgSubmit');
+            if (!btn || btn.disabled) return;
+            const message = document.getElementById('sendMsgText').value.trim();
+            const files = sendChosenFiles.slice();
+
+            // Prevalidación de UX; el servidor sigue siendo la fuente de verdad.
+            if (files.length > MAX_SEND_FILES) {
+                iziToast.warning({ message: `Máximo ${MAX_SEND_FILES} archivos por envío` });
+                return;
+            }
+            const tooBig = files.find(f => f.size > MAX_SEND_FILE_BYTES);
+            if (tooBig) {
+                iziToast.warning({ message: `El archivo "${escapeHTML(tooBig.name)}" supera el límite de 20 MB` });
+                return;
+            }
+            if (files.reduce((sum, f) => sum + f.size, 0) > MAX_SEND_TOTAL_BYTES) {
+                iziToast.warning({ message: 'El total de archivos supera el límite de 50 MB' });
+                return;
+            }
+            if (!files.length && !message) {
+                iziToast.warning({ message: 'Escribe un mensaje o adjunta al menos un archivo' });
+                return;
+            }
+
+            const originalHTML = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i>Enviando...';
+            const url = files.length
+                ? `/api/admin/users/${target.id}/send-file`
+                : `/api/admin/users/${target.id}/send-message`;
             try {
-                const res = await fetch(`/api/admin/users/${telegramId}/send-message`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ message: message.trim(), userId: currentUser.telegram_id })
-                });
-                const data = await res.json();
-                if (res.ok) {
-                    iziToast.success({ message: '✅ Mensaje enviado correctamente' });
+                let res;
+                if (files.length) {
+                    const formData = new FormData();
+                    files.forEach(f => formData.append('files', f, f.name));
+                    if (message) formData.append('message', message);
+                    // No fijar Content-Type: el wrapper fetch añade solo initData.
+                    res = await fetch(url, { method: 'POST', body: formData });
                 } else {
-                    iziToast.error({ message: data.error || 'Error al enviar el mensaje' });
+                    res = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ message, userId: currentUser.telegram_id })
+                    });
                 }
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    // El backend puede devolver el envelope parcial incluso con
+                    // 400/403/429/502: mostrar el detalle antes que el error genérico.
+                    if (data.partial === true) {
+                        iziToast.warning({
+                            message: buildSendPartialMessage(
+                                data,
+                                data.error || SEND_STATUS_ERRORS[res.status] || 'Error al enviar el mensaje',
+                                !!message
+                            )
+                        });
+                    } else {
+                        iziToast.error({ message: escapeHTML(data.error || SEND_STATUS_ERRORS[res.status] || 'Error al enviar el mensaje') });
+                    }
+                    return;
+                }
+                if (data.partial === true) {
+                    iziToast.warning({ message: buildSendPartialMessage(data, null, !!message) });
+                    return;
+                }
+                if (!data.success) {
+                    iziToast.error({ message: escapeHTML(data.error || 'No se pudo completar el envío') });
+                    return;
+                }
+                iziToast.success({
+                    message: files.length
+                        ? `✅ ${escapeHTML(data.sent || files.length)} archivo(s) enviados correctamente`
+                        : '✅ Mensaje enviado correctamente'
+                });
+                closeSendMsgModal();
             } catch (e) {
                 iziToast.error({ message: 'Error de conexión al enviar el mensaje' });
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalHTML;
             }
         };
+
+        document.addEventListener('keydown', (e) => {
+            const modal = document.getElementById('sendMsgModal');
+            if (!modal || modal.classList.contains('hidden')) return;
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                closeSendMsgModal();
+            } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault(); // Enter simple inserta salto de línea
+                submitDirectMessage();
+            }
+        });
 
         window.saveBalanceEdit = async (telegramId) => {
             const btn = document.getElementById('saveBalanceBtn');
