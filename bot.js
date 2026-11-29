@@ -3092,7 +3092,7 @@ function getMainKeyboard(ctx) {
     const buttons = [
         ['🎲 Jugar', '💰 Mi dinero'],
         ['📋 Mis jugadas', '👥 Referidos'],
-        ['❓ Cómo jugar', '🌐 Abrir Web-App'],
+        ['❓ Ayuda y Soporte', '🌐 Abrir Web-App'],
         ['❌ Cancelar']
     ];
     if (isAdmin(ctx.from.id) || hasAnyRole(ctx.from.id)) {
@@ -3823,7 +3823,7 @@ bot.action('bet_override_accept', async (ctx) => {
         });
         if (!limitCheckBot.ok) {
             // Re-validar con datos frescos de BD para obtener el monto admisible actualizado
-            const freshCheck = await validateBetLimits(clamped.items, betType, {
+            const freshCheck = await validateBetLimits(items, betType, {
                 max_cup: exceedData?.maxCup,
                 max_usd: exceedData?.maxUsd
             }, { userId: uid, sessionId, excludeBetId: null });
@@ -6170,7 +6170,7 @@ bot.on(message('text'), async (ctx) => {
     const user = ctx.dbUser;
 
     if (user?.is_banned) {
-        const bannedButtonTexts = ['🎲 Jugar', '💰 Mi dinero', '📋 Mis jugadas', '👥 Referidos', '❓ Cómo jugar', '🌐 Abrir Web-App', '🔧 Admin', '❌ Cancelar'];
+        const bannedButtonTexts = ['🎲 Jugar', '💰 Mi dinero', '📋 Mis jugadas', '👥 Referidos', '❓ Ayuda y Soporte', '🌐 Abrir Web-App', '🔧 Admin', '❌ Cancelar'];
         if (text.startsWith('/') || bannedButtonTexts.includes(text)) {
             await ctx.reply('🚫 Tu cuenta ha sido baneada.');
             return;
@@ -6312,7 +6312,7 @@ bot.on(message('text'), async (ctx) => {
     }
 
     // 2. Verificar si es un botón del menú principal
-    const mainButtons = ['🎲 Jugar', '💰 Mi dinero', '📋 Mis jugadas', '👥 Referidos', '❓ Cómo jugar', '🌐 Abrir Web-App', '🔧 Admin'];
+    const mainButtons = ['🎲 Jugar', '💰 Mi dinero', '📋 Mis jugadas', '👥 Referidos', '❓ Ayuda y Soporte', '🌐 Abrir Web-App', '🔧 Admin'];
     if (mainButtons.includes(text)) {
         if (text === '🎲 Jugar') {
             await safeEdit(ctx, '🎲 Por favor, selecciona una lotería para comenzar a jugar:', playLotteryKbd());
@@ -6462,7 +6462,7 @@ bot.on(message('text'), async (ctx) => {
                 await ctx.reply('❌ Ocurrió un error inesperado. Por favor, intenta más tarde.');
             }
             return;
-        } else if (text === '❓ Cómo jugar') {
+        } else if (text === '❓ Ayuda y Soporte') {
             await safeEdit(ctx,
                 '📩 <b>¿Necesitas ayuda?</b>\n\n' +
                 'Puedes escribirnos directamente en este chat. Nuestro equipo de soporte te responderá a la mayor brevedad.\n\n',

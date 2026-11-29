@@ -54,6 +54,62 @@ const upload = multer({
     limits: { fileSize: 5 * 1024 * 1024 } // 5MB
 });
 
+// Límites para adjuntos enviados por admin (independientes de los depósitos).
+const MAX_FILES = 5;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+const PHOTO_LIMIT = 10 * 1024 * 1024;
+const SEND_DELAY_MS = 1100;
+
+// Storage acotado: aborta en cuanto se supera el total permitido, en lugar de
+// bufferedar toda la petición y comprobar el tamaño después.
+const adminFileStorage = {
+    _handleFile(req, file, cb) {
+        const chunks = [];
+        let size = 0;
+        let done = false;
+        const accumulated = Number(req.adminUploadBytes || 0);
+
+        const fail = (code) => {
+            if (done) return;
+            done = true;
+            const err = new Error(code === 'LIMIT_FILE_SIZE'
+                ? 'El archivo supera el límite (20 MB)'
+                : 'El total de archivos supera el límite (50 MB)');
+            err.code = code;
+            cb(err);
+        };
+
+        file.stream.on('data', (chunk) => {
+            if (done) return;
+            size += chunk.length;
+            if (size > MAX_FILE_BYTES) return fail('LIMIT_FILE_SIZE');
+            if (accumulated + size > MAX_TOTAL_BYTES) return fail('LIMIT_TOTAL_SIZE');
+            chunks.push(chunk);
+        });
+        file.stream.on('limit', () => fail('LIMIT_FILE_SIZE'));
+        file.stream.on('error', (err) => {
+            if (!done) { done = true; cb(err); }
+        });
+        file.stream.on('end', () => {
+            if (done) return;
+            done = true;
+            req.adminUploadBytes = accumulated + size;
+            cb(null, { buffer: Buffer.concat(chunks, size) });
+        });
+    },
+    _removeFile(req, file, cb) {
+        delete file.buffer;
+        cb(null);
+    }
+};
+
+const uploadAdminFiles = multer({
+    storage: adminFileStorage,
+    limits: { fileSize: MAX_FILE_BYTES, files: MAX_FILES }
+});
+const uploadAdminFilesArray = uploadAdminFiles.array('files', MAX_FILES);
+
 // ========== MAPA DE REGIONES CON EMOJIS ==========
 const regionMap = {
     'Florida': { key: 'florida', emoji: '🦩' },
@@ -6682,7 +6738,7 @@ app.post('/api/admin/users/:telegramId/reset', async (req, res) => {
 
 // Enviar mensaje directo a un usuario (admin o user_manager)
 app.post('/api/admin/users/:telegramId/send-message', async (req, res) => {
-    const requesterId = req.verifiedTelegramId || req.body.userId;
+    const requesterId = req.verifiedTelegramId;
     if (!requesterId) return res.status(403).json({ error: 'No autorizado' });
     if (!isAdmin(requesterId) && !(await hasRole(requesterId, 'user_manager'))) {
         return res.status(403).json({ error: 'No tienes permisos' });
@@ -6704,7 +6760,7 @@ app.post('/api/admin/users/:telegramId/send-message', async (req, res) => {
         if (!isAdmin(requesterId)) {
             const { data: senderData } = await supabase.from('users').select('first_name, username').eq('telegram_id', requesterId).single();
             const { data: targetData } = await supabase.from('users').select('first_name, username').eq('telegram_id', targetUserId).maybeSingle();
-            const responderName = senderData?.username ? `@${escapeHTML(senderData.username)}` : escapeHTML(senderData?.first_name || 'Sub-Admin');
+            const responderName = senderData?.username ? `@${escapeHTML(senderData.username)}` : `${escapeHTML(senderData?.first_name || 'Sub-Admin')} (${requesterId})`;
             const targetName = targetData?.first_name || `ID ${targetUserId}`;
             const targetUsername = targetData?.username ? ` @${escapeHTML(targetData.username)}` : '';
             for (const adminId of ADMIN_IDS) {
@@ -6724,6 +6780,241 @@ app.post('/api/admin/users/:telegramId/send-message', async (req, res) => {
         console.error('[AdminDirectMsg] Error enviando mensaje a', targetUserId, ':', e.message);
         res.status(500).json({ error: 'No se pudo enviar el mensaje. El usuario podría haber bloqueado el bot.' });
     }
+});
+
+// ========== ENVÍO DE ADJUNTOS POR ADMIN (S1-S3) ==========
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function sanitizeAttachmentFilename(originalname, index) {
+    let name = String(originalname || '');
+    try {
+        // Algunos clientes envían el nombre en UTF-8 interpretado como latin1.
+        if (/[ÃÂÐÑðÿ]/.test(name)) {
+            const fixed = Buffer.from(name, 'latin1').toString('utf8');
+            if (fixed && !fixed.includes('\uFFFD')) name = fixed;
+        }
+    } catch (e) {}
+    name = name
+        .replace(/\\/g, '/')
+        .split('/')
+        .pop()
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .trim()
+        .slice(0, 128);
+    return name || `archivo-${index + 1}`;
+}
+
+function parseAdminFiles(req, res) {
+    req.adminUploadBytes = 0;
+    return new Promise((resolve, reject) => {
+        uploadAdminFilesArray(req, res, (err) => err ? reject(err) : resolve());
+    });
+}
+
+function respondAdminFileError(err, res) {
+    if (err?.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'El archivo supera el límite (20 MB)' });
+    if (err?.code === 'LIMIT_TOTAL_SIZE') return res.status(413).json({ error: 'El total de archivos supera el límite (50 MB)' });
+    if (err?.code === 'LIMIT_UNEXPECTED_FILE') return res.status(400).json({ error: 'Máximo 5 archivos' });
+    return res.status(400).json({ error: 'No se pudieron procesar los archivos' });
+}
+
+function isTerminalRecipientError(err) {
+    const desc = String(err?.description || err?.response?.description || err?.message || '').toLowerCase();
+    return /blocked by the user|bot was blocked|user is deactivated|chat not found|chat_id is invalid|bot was kicked/.test(desc);
+}
+
+function isRateLimitError(err) {
+    const desc = String(err?.description || err?.message || '');
+    return err?.code === 429 || err?.response?.statusCode === 429 ||
+        (err?.parameters != null && Number(err.parameters.retry_after) >= 0 && /too many requests/i.test(desc));
+}
+
+function isInvalidFileError(err) {
+    const desc = String(err?.description || err?.message || '').toLowerCase();
+    return /photo_invalid_dimensions|invalid.*file|file.*invalid|unsupported.*file/.test(desc);
+}
+
+function describeAdminFileError(err) {
+    if (isTerminalRecipientError(err)) return 'El usuario bloqueó el bot o el chat no está disponible';
+    if (isRateLimitError(err)) return 'Telegram limitó el envío (429)';
+    if (isInvalidFileError(err)) return 'El archivo no es válido para Telegram';
+    return String(err?.description || err?.message || 'Error desconocido').slice(0, 200);
+}
+
+async function sendAdminFileWithRetry(sendFn) {
+    try {
+        return await sendFn();
+    } catch (err) {
+        if (!isRateLimitError(err)) throw err;
+        const retryAfter = Number(err?.parameters?.retry_after);
+        const waitMs = Number.isFinite(retryAfter) ? Math.min(Math.max(retryAfter, 0) * 1000, 5000) : 0;
+        if (waitMs > 0) await sleep(waitMs);
+        return await sendFn(); // una sola vez
+    }
+}
+
+// Enviar uno o varios archivos a un usuario (admin o user_manager)
+app.post('/api/admin/users/:telegramId/send-file', async (req, res) => {
+    const requesterId = req.verifiedTelegramId;
+    if (!requesterId) return res.status(403).json({ error: 'No autorizado' });
+    if (!isAdmin(requesterId) && !(await hasRole(requesterId, 'user_manager'))) {
+        return res.status(403).json({ error: 'No tienes permisos' });
+    }
+    const targetUserId = parseInt(req.params.telegramId, 10);
+    if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+        return res.status(400).json({ error: 'ID de usuario inválido' });
+    }
+    // Antes de parsear el multipart: no hay punto de envío sin bot disponible.
+    if (!bot?.telegram) return res.status(503).json({ error: 'Bot no disponible' });
+
+    let files;
+    try {
+        await parseAdminFiles(req, res);
+        files = req.files || [];
+    } catch (err) {
+        console.warn('[AdminSendFile] Error parseando archivos:', err?.code || err?.message);
+        return respondAdminFileError(err, res);
+    }
+
+    if (!files.length) return res.status(400).json({ error: 'Debes adjuntar al menos un archivo' });
+    const totalBytes = files.reduce((sum, f) => sum + (f.buffer?.length || 0), 0);
+    if (totalBytes > MAX_TOTAL_BYTES) {
+        return res.status(413).json({ error: 'El total de archivos supera el límite (50 MB)' });
+    }
+
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    const botName = botInfo?.first_name || botInfo?.username || '4pu3$t4$ Qva®';
+    const header = `<b>${escapeHTML(botName)}</b> — ADMIN:\n\n`;
+    const captionText = rawMessage ? header + escapeHTML(rawMessage) : '';
+    if (captionText.length > 4096) return res.status(400).json({ error: 'El mensaje es demasiado largo' });
+
+    const useCaption = !!captionText && captionText.length <= 1024;
+    const results = [];
+    let sent = 0;
+    let failed = 0;
+    let skipped = 0;
+    let textSent = false;
+    let textFailed = false;
+    let terminalError = null;
+    let rateLimitError = null;
+    let invalidFileError = null;
+    let firstError = null;
+    let stopped = false;
+
+    const noteError = (err) => {
+        if (!firstError) firstError = describeAdminFileError(err);
+        if (isTerminalRecipientError(err)) terminalError = err;
+        else if (isRateLimitError(err)) rateLimitError = err;
+        else if (isInvalidFileError(err)) invalidFileError = err;
+    };
+
+    for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const filename = sanitizeAttachmentFilename(file.originalname, i);
+        const size = file.buffer?.length || 0;
+        const asPhoto = /^image\//i.test(file.mimetype || '') && size <= PHOTO_LIMIT;
+        const kind = asPhoto ? 'photo' : 'document';
+
+        if (stopped) {
+            results.push({ index: i, filename, kind, ok: false, error: 'Envío detenido: destinatario no disponible' });
+            skipped++;
+            continue;
+        }
+
+        const extra = { parse_mode: 'HTML', protect_content: true };
+        if (useCaption && i === 0) extra.caption = captionText;
+
+        try {
+            const payload = { source: file.buffer, filename };
+            await sendAdminFileWithRetry(() => asPhoto
+                ? bot.telegram.sendPhoto(targetUserId, payload, extra)
+                : bot.telegram.sendDocument(targetUserId, payload, extra));
+            sent++;
+            if (extra.caption) textSent = true;
+            results.push({ index: i, filename, kind, ok: true });
+        } catch (err) {
+            const message = describeAdminFileError(err);
+            noteError(err);
+            failed++;
+            results.push({ index: i, filename, kind, ok: false, error: message });
+            if (isTerminalRecipientError(err)) stopped = true;
+            console.warn(`[AdminSendFile] Falló archivo ${i + 1} para ${targetUserId}:`, err?.message || err);
+        }
+
+        if (i < files.length - 1 && !stopped) await sleep(SEND_DELAY_MS);
+    }
+
+    // El texto viaja como caption del primer archivo si cabe. Si no cabe, o si
+    // el primer archivo falló, se envía una sola vez al final del bucle.
+    if (captionText && !textSent && !terminalError) {
+        try {
+            await sendAdminFileWithRetry(() => bot.telegram.sendMessage(targetUserId, captionText, {
+                parse_mode: 'HTML', protect_content: true
+            }));
+            textSent = true;
+        } catch (err) {
+            textFailed = true;
+            noteError(err);
+            console.warn('[AdminSendFile] Falló mensaje de texto para', targetUserId, ':', err?.message || err);
+        }
+    }
+
+    if (!isAdmin(requesterId)) {
+        try {
+            const { data: senderData } = await supabase.from('users').select('first_name, username').eq('telegram_id', requesterId).single();
+            const { data: targetData } = await supabase.from('users').select('first_name, username').eq('telegram_id', targetUserId).maybeSingle();
+            const responderName = senderData?.username ? `@${escapeHTML(senderData.username)}` : `${escapeHTML(senderData?.first_name || 'Sub-Admin')} (${requesterId})`;
+            const targetName = targetData?.first_name || `ID ${targetUserId}`;
+            const targetUsername = targetData?.username ? ` @${escapeHTML(targetData.username)}` : '';
+            const summary = results.map(r =>
+                `${r.ok ? '✅' : r.error === 'Envío detenido: destinatario no disponible' ? '⏭️' : '❌'} ${r.index + 1}. ${escapeHTML(r.filename)}${r.ok ? '' : ` — ${escapeHTML(r.error || 'falló')}`}`
+            ).join('\n');
+            const noteText = rawMessage
+                ? escapeHTML(rawMessage.length > 300 ? rawMessage.slice(0, 300) + '…' : rawMessage)
+                : '';
+            let notice = `📎 <b>Archivos de Sub-Admin ${responderName}</b>\n\n👤 <b>Para:</b> ${escapeHTML(targetName)}${targetUsername} (${targetUserId})\n\n${summary}`;
+            if (noteText) notice += `\n\n━━━━━━━━━━━━━━━\n📨 ${noteText}`;
+            if (notice.length > 4096) notice = notice.slice(0, 4093) + '...';
+            for (const adminId of ADMIN_IDS) {
+                try {
+                    await bot.telegram.sendMessage(adminId, notice, { parse_mode: 'HTML' });
+                } catch (e) {
+                    console.warn(`[AdminSendFile] Error notificando a superadmin ${adminId}:`, e.message);
+                }
+            }
+        } catch (e) {
+            console.warn('[AdminSendFile] Error preparando notificación a superadmins:', e.message);
+        }
+    }
+
+    const anyFailure = failed > 0 || skipped > 0 || textFailed;
+    const success = sent > 0 && !anyFailure;
+    const partial = sent > 0 && anyFailure;
+
+    let status = 200;
+    let error = null;
+    if (terminalError) {
+        status = 403;
+        error = 'El usuario bloqueó el bot o el chat no está disponible';
+    } else if (rateLimitError) {
+        status = 429;
+        error = 'Telegram limitó el envío (429). Inténtalo de nuevo en unos segundos';
+    } else if (invalidFileError) {
+        status = 400;
+        error = 'El archivo no es válido para Telegram';
+    } else if (sent === 0) {
+        status = 502;
+        error = 'No se pudo completar el envío';
+    } else if (anyFailure) {
+        error = firstError || 'Algunos archivos no se pudieron enviar';
+    }
+
+    const body = { success, partial, sent, failed, skipped, total: files.length, textSent, results };
+    if (error) body.error = error;
+    res.status(status).json(body);
 });
 
 // Obtener usuarios eliminados
