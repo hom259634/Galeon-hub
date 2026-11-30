@@ -6409,7 +6409,7 @@ Varios por línea: 17x32 17x62 32x62 con 3 CUP<br>`;
                 }
                 iziToast.success({
                     message: files.length
-                        ? `✅ ${escapeHTML(data.sent || files.length)} archivo(s) enviados correctamente`
+                        ? `✅ ${escapeHTML(data.sent || files.length)} archivo(s) enviado(s) correctamente`
                         : '✅ Mensaje enviado correctamente'
                 });
                 closeSendMsgModal();
@@ -6461,7 +6461,11 @@ Varios por línea: 17x32 17x62 32x62 con 3 CUP<br>`;
                     renderManageUsersView(_activeUsersContainer);
                 } else {
                     const err = await res.json();
-                    iziToast.error({ message: err.error || 'Error al actualizar' });
+                    if (err.error === 'Estos valores ya estan registrados') {
+                        iziToast.warning({ message: 'Estos valores ya estan registrados' });
+                    } else {
+                        iziToast.error({ message: err.error || 'Error al actualizar' });
+                    }
                     btn.disabled = false;
                     btn.innerHTML = '💾 Guardar cambios';
                 }
@@ -6883,7 +6887,11 @@ const date = new Date(b.placed_at).toLocaleString('es-CU', { day: 'numeric', mon
                             renderTransferMinsView(); // Refrescar
                         } else {
                             const err = await res.json();
-                            iziToast.error({ message: err.error });
+                            if (err.error === 'Estos valores ya estan registrados') {
+                                iziToast.warning({ message: 'Estos valores ya estan registrados' });
+                            } else {
+                                iziToast.error({ message: err.error });
+                            }
                             btn.disabled = false;
                             btn.textContent = originalText;
                         }
