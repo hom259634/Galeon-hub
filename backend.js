@@ -2584,10 +2584,10 @@ app.post('/api/deposit-requests', upload.single('screenshot'), async (req, res) 
     }
 
     if (method.min_amount !== null && parsed.amount < method.min_amount) {
-        return res.status(400).json({ error: `Monto mínimo: ${method.min_amount} ${currency}` });
+        return res.status(400).json({ error: `❌ Monto mínimo: ${method.min_amount} ${currency}` });
     }
     if (method.max_amount !== null && parsed.amount > method.max_amount) {
-        return res.status(400).json({ error: `Monto máximo: ${method.max_amount} ${currency}` });
+        return res.status(400).json({ error: `❌ Monto máximo: ${method.max_amount} ${currency}` });
     }
 
     const fileName = `deposit_${userId}_${Date.now()}.jpg`;
@@ -2706,10 +2706,10 @@ app.post('/api/withdraw-requests', async (req, res) => {
     }
 
     if (method.min_amount !== null && parsedAmount < method.min_amount) {
-        return res.status(400).json({ error: `Monto mínimo: ${method.min_amount} ${currency}` });
+        return res.status(400).json({ error: `❌ Monto mínimo: ${method.min_amount} ${currency}` });
     }
     if (method.max_amount !== null && parsedAmount > method.max_amount) {
-        return res.status(400).json({ error: `Monto máximo: ${method.max_amount} ${currency}` });
+        return res.status(400).json({ error: `❌ Monto máximo: ${method.max_amount} ${currency}` });
     }
 
     const { data: existingPending } = await supabase
@@ -2841,7 +2841,7 @@ app.post('/api/transfer', async (req, res) => {
 
     // Si después de todo no hay mínimo (o es 0), no validamos mínimo
     if (minByCurrency !== null && minByCurrency > 0 && parsedAmount < minByCurrency) {
-        return res.status(400).json({ error: `El monto mínimo para transferir es ${minByCurrency.toFixed(2)} ${currency}.` });
+        return res.status(400).json({ error: `❌ El monto mínimo para transferir es ${minByCurrency.toFixed(2)} ${currency}.` });
     }
 
     if (from === to) {
@@ -4478,6 +4478,15 @@ app.put('/api/admin/transfer-mins', requireAdmin, async (req, res) => {
     if (isNaN(cupVal) || cupVal < 0 || isNaN(usdVal) || usdVal < 0) {
         return res.status(400).json({ error: 'Valores inválidos' });
     }
+
+    // Verificar si los valores son iguales a los actuales
+    const currentMinCup = await getTransferMinCUP();
+    const currentMinUsd = await getTransferMinUSD();
+    if (currentMinCup !== null && currentMinUsd !== null &&
+        cupVal === currentMinCup && usdVal === currentMinUsd) {
+        return res.status(400).json({ error: 'Estos valores ya estan registrados' });
+    }
+
     await setTransferMins(cupVal, usdVal);
     res.json({ success: true });
 });
@@ -6142,6 +6151,12 @@ app.put('/api/admin/users/:telegramId/balance', async (req, res) => {
         const oldCupVal = parseFloat(user.cup) || 0;
         const oldUsdVal = parseFloat(user.usd) || 0;
         const oldBonusVal = parseFloat(user.bonus_cup) || 0;
+
+        // Verificar si los valores son iguales a los actuales
+        if (cup === oldCupVal && usd === oldUsdVal && bonus_cup === oldBonusVal) {
+            return res.status(400).json({ error: 'Estos valores ya estan registrados' });
+        }
+
         const _diffCup = cup - oldCupVal;
         const _diffUsd = usd - oldUsdVal;
 
@@ -6975,7 +6990,7 @@ app.post('/api/admin/users/:telegramId/send-file', async (req, res) => {
             const noteText = rawMessage
                 ? escapeHTML(rawMessage.length > 300 ? rawMessage.slice(0, 300) + '…' : rawMessage)
                 : '';
-            let notice = `📎 <b>Archivos de Sub-Admin ${responderName}</b>\n\n👤 <b>Para:</b> ${escapeHTML(targetName)}${targetUsername} (${targetUserId})\n\n${summary}`;
+            let notice = `✉️ <b>Mensaje de Sub-Admin ${responderName}</b>\n\n👤 <b>Para:</b> ${escapeHTML(targetName)}${targetUsername} (${targetUserId})\n\n${summary}`;
             if (noteText) notice += `\n\n━━━━━━━━━━━━━━━\n📨 ${noteText}`;
             if (notice.length > 4096) notice = notice.slice(0, 4093) + '...';
             for (const adminId of ADMIN_IDS) {
@@ -6983,6 +6998,26 @@ app.post('/api/admin/users/:telegramId/send-file', async (req, res) => {
                     await bot.telegram.sendMessage(adminId, notice, { parse_mode: 'HTML' });
                 } catch (e) {
                     console.warn(`[AdminSendFile] Error notificando a superadmin ${adminId}:`, e.message);
+                }
+            }
+
+            // Reenviar cada archivo a los superadmins (debajo del resumen)
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                const filename = sanitizeAttachmentFilename(file.originalname, i);
+                const size = file.buffer?.length || 0;
+                const asPhoto = /^image\//i.test(file.mimetype || '') && size <= PHOTO_LIMIT;
+                const kind = asPhoto ? 'photo' : 'document';
+                const extra = { parse_mode: 'HTML', protect_content: true };
+                const payload = { source: file.buffer, filename };
+                for (const adminId of ADMIN_IDS) {
+                    try {
+                        await sendAdminFileWithRetry(() => asPhoto
+                            ? bot.telegram.sendPhoto(adminId, payload, extra)
+                            : bot.telegram.sendDocument(adminId, payload, extra));
+                    } catch (e) {
+                        console.warn(`[AdminSendFile] Error reenviando archivo ${i + 1} a superadmin ${adminId}:`, e.message);
+                    }
                 }
             }
         } catch (e) {
