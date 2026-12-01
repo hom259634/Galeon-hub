@@ -4484,7 +4484,7 @@ app.put('/api/admin/transfer-mins', requireAdmin, async (req, res) => {
     const currentMinUsd = await getTransferMinUSD();
     if (currentMinCup !== null && currentMinUsd !== null &&
         cupVal === currentMinCup && usdVal === currentMinUsd) {
-        return res.status(400).json({ error: 'Estos valores ya estan registrados' });
+        return res.status(400).json({ error: 'Estos valores ya están registrados.' });
     }
 
     await setTransferMins(cupVal, usdVal);
@@ -6154,7 +6154,7 @@ app.put('/api/admin/users/:telegramId/balance', async (req, res) => {
 
         // Verificar si los valores son iguales a los actuales
         if (cup === oldCupVal && usd === oldUsdVal && bonus_cup === oldBonusVal) {
-            return res.status(400).json({ error: 'Estos valores ya estan registrados' });
+            return res.status(400).json({ error: 'Estos valores ya están registrados.' });
         }
 
         const _diffCup = cup - oldCupVal;
