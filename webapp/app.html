@@ -535,8 +535,17 @@
                         <div id="depositMethodLimits" class="text-xs text-gray-400 mb-2"></div>
                         <div class="mb-3">
                             <input type="file" id="depositScreenshot" accept="image/*" class="hidden" onchange="onDepositScreenshotChange(event)">
-                            <button type="button" id="depositScreenshotBtn" class="file-input w-full text-left font-semibold cursor-pointer" onclick="handleDepositScreenshotClick()">Seleccionar archivo</button>
-                            <p id="depositScreenshotName" class="text-xs text-gray-400 mt-2 hidden" aria-live="polite"></p>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <button type="button" id="depositScreenshotBtn"
+                                    class="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 active:scale-[.98] transition-colors shrink-0"
+                                    onclick="handleDepositScreenshotClick()">📎 Adjuntar archivo</button>
+                                <div id="depositScreenshotRow" class="hidden flex items-center gap-2 bg-gray-700/60 rounded-lg px-3 py-2 max-w-full min-w-0">
+                                    <span id="depositScreenshotName" class="send-file-name text-xs text-gray-200 min-w-0" aria-live="polite"></span>
+                                    <button type="button" id="depositScreenshotRemoveBtn"
+                                        class="min-h-[36px] bg-teal-800 hover:bg-teal-700 px-3 py-2 rounded-lg text-xs font-semibold text-white shrink-0"
+                                        onclick="handleDepositScreenshotRemove()" aria-label="Quitar captura adjunta">✕ Quitar</button>
+                                </div>
+                            </div>
                         </div>
                         <input type="text" id="depositAmount" placeholder="Monto (ej: 500 CUP, 10 USDT, 100 TRX)" class="w-full p-3 rounded-xl bg-gray-800 text-white border border-indigo-500 mb-3">
                         <button id="submitDepositBtn" class="w-full bg-indigo-600 py-3 rounded-xl font-semibold hover:bg-indigo-700">Enviar solicitud</button>
@@ -2777,52 +2786,66 @@ Varios por línea: 17x32 17x62 32x62 con 3 CUP<br>`;
             }
         }
 
-        // ----- Captura de depósito: alternar Seleccionar / Eliminar archivo -----
+        // ----- Captura de depósito: botón fijo + fila/chip con el archivo adjunto -----
+        // Fuente de verdad del adjunto: el File elegido sobrevive a limpiar el input
+        // (p. ej. si el usuario cancela el diálogo del selector).
+        let pendingDepositScreenshotFile = null;
+
         function resetDepositScreenshot() {
             const input = document.getElementById('depositScreenshot');
-            const btn = document.getElementById('depositScreenshotBtn');
+            const row = document.getElementById('depositScreenshotRow');
             const name = document.getElementById('depositScreenshotName');
+            pendingDepositScreenshotFile = null;
             if (input) input.value = '';
-            if (btn) btn.textContent = 'Seleccionar archivo';
             if (name) {
                 name.textContent = '';
                 name.removeAttribute('title');
-                name.classList.add('hidden');
             }
+            if (row) row.classList.add('hidden');
         }
 
         function onDepositScreenshotChange(event) {
-            const file = event.target.files && event.target.files[0];
-            const btn = document.getElementById('depositScreenshotBtn');
+            const f = (event.target.files && event.target.files[0]) || null;
+            pendingDepositScreenshotFile = f;
+            const row = document.getElementById('depositScreenshotRow');
             const name = document.getElementById('depositScreenshotName');
-            if (!file) {
+            if (!f) {
                 resetDepositScreenshot();
                 return;
             }
-            if (btn) btn.textContent = 'Eliminar archivo';
+            // Mostrar la fila antes de escribir el nombre para que la región
+            // aria-live esté visible cuando se anuncie el archivo.
+            if (row) row.classList.remove('hidden');
             if (name) {
-                name.textContent = `Archivo: ${file.name}`;
-                name.title = file.name;
-                name.classList.remove('hidden');
+                name.textContent = `Archivo: ${f.name}`;
+                name.title = f.name;
             }
         }
 
         function handleDepositScreenshotClick() {
             const input = document.getElementById('depositScreenshot');
-            if (input.files && input.files.length) {
-                resetDepositScreenshot();
-                return;
-            }
+            if (!input) return;
+            // No se borra el adjunto pendiente: solo se limpia el valor para permitir
+            // volver a elegir la misma captura (el evento change se dispara de nuevo).
+            // Si el usuario cancela el diálogo, pendingDepositScreenshotFile sigue válido.
+            input.value = '';
             input.click();
         }
 
+        function handleDepositScreenshotRemove() {
+            resetDepositScreenshot();
+            document.getElementById('depositScreenshotBtn')?.focus();
+        }
+
         // Exponer handlers para los atributos inline (el script vive dentro de un IIFE)
+        window.resetDepositScreenshot = resetDepositScreenshot;
         window.onDepositScreenshotChange = onDepositScreenshotChange;
         window.handleDepositScreenshotClick = handleDepositScreenshotClick;
+        window.handleDepositScreenshotRemove = handleDepositScreenshotRemove;
 
         document.getElementById('submitDepositBtn').addEventListener('click', async () => {
             const methodId = document.getElementById('depositMethodSelect').value;
-            const file = document.getElementById('depositScreenshot').files[0];
+            const file = pendingDepositScreenshotFile || document.getElementById('depositScreenshot').files[0];
             const amount = document.getElementById('depositAmount').value.trim();
             if (!methodId || !file || !amount) {
                 iziToast.warning({ message: !file ? 'Por favor, adjunta la captura de pantalla' : 'Completa todos los campos' });
