@@ -25,6 +25,14 @@ const cron = require('node-cron');
 const moment = require('moment-timezone');
 const axios = require('axios');
 
+// ========== MÓDULO COMPARTIDO DE CANONIZACIÓN ==========
+const {
+    normalizeParleValue,
+    canonizeItems,
+    canonizeItemsForCrossResolution,
+    setsIntersect
+} = require('./shared/canonization');
+
 // ========== CONFIGURACIÓN DESDE .ENV ==========
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_IDS = process.env.ADMIN_IDS ? process.env.ADMIN_IDS.split(',').map(id => parseInt(id.trim())) : [];
@@ -79,6 +87,22 @@ const bot = new Telegraf(BOT_TOKEN);
 bot.pendingNotifications = new Map();
 let botInfo = { username: 'bot', first_name: 'Bot' };
 
+// Obtiene el nombre del bot vía getMe() cada vez (sin cache)
+async function getBotName() {
+    try {
+        const me = await bot.telegram.getMe();
+        return me.first_name || '4pu3$t4$Qva®';
+    } catch (e) {
+        console.error('[Bot] Error obteniendo nombre del bot via getMe():', e.message);
+        return '4pu3$t4$Qva®';
+    }
+}
+
+// Helper para generar clave compuesta en pendingLimitModals
+function getModalKey(lottery, betType, uid) {
+    return `${lottery}:${betType}:${uid}`;
+}
+
 // ========== LOCK POR USUARIO PARA APUESTAS CONCURRENTES ==========
 const userBetLocks = new Map();
 async function withUserBetLock(userId, fn) {
@@ -130,33 +154,6 @@ if (!global.resolvedBotCanon) global.resolvedBotCanon = new Map();
 // Exponer para que backend.js pueda limpiar la sesión del bot al resolver desde la web
 bot.localSession = localSession;
 if (!bot.pendingLimitModals) bot.pendingLimitModals = new Map();
-
-// ========== FUNCIONES AUXILIARES PARA CRUCE ==========
-function canonizeItemsSetBot(items = [], betType) {
-    const set = new Set();
-    try {
-        for (const it of items || []) {
-            if (!it) continue;
-            if (betType === 'parle') {
-                const v = (typeof normalizeParleValue === 'function' ? normalizeParleValue(it.numero) : it.numero);
-                if (v != null && String(v).trim()) set.add(String(v).trim());
-                continue;
-            }
-            if (it.numero != null && String(it.numero).trim()) set.add(String(it.numero).trim());
-        }
-    } catch (e) {}
-    return set;
-}
-
-function setsIntersectBot(a, b) {
-    if (!a || !b) return false;
-    const small = a.size <= b.size ? a : b;
-    const large = a.size <= b.size ? b : a;
-    for (const x of small) {
-        if (large.has(x)) return true;
-    }
-    return false;
-}
 
 // ========== FUNCIÓN PARA VERIFICAR SI UN USUARIO ES ADMIN ==========
 function isAdmin(userId) {
@@ -481,12 +478,6 @@ function formatReferralPercent(rate) {
     if (Number.isInteger(percent)) return percent.toString();
     // Si no, redondeamos a 2 decimales y eliminamos ceros sobrantes
     return parseFloat(percent.toFixed(2)).toString();
-}
-
-function normalizeParleValue(value) {
-    const match = String(value || '').trim().match(/^(\d{2})\s*x\s*(\d{2})$/i);
-    if (!match) return null;
-    return [match[1], match[2]].sort().join('x');
 }
 
 // Desglose unificado del número ganador de 7 dígitos.
@@ -2326,25 +2317,17 @@ function buildCrossResolvedMessage(botItems, betType, exceedData, webCanonSet) {
     const typeNoun = (betType === 'fijo' || betType === 'corridos') ? 'número' : formatBetTypeLabel(betType).toLowerCase();
     const nounPlural = typeNoun === 'número' ? 'números' : typeNoun === 'centena' ? 'centenas' : `${typeNoun}s`;
 
-    // Función para obtener el valor canónico de un item (igual que canonizeItemsSetBot)
+    // Filtrar items que intersectan con lo resuelto por web
     const canonOf = (item) => {
         if (betType === 'parle') {
             return normalizeParleValue(item.numero) || item.numero;
         }
         return item.numero;
     };
+    const filteredItems = botItems.filter(item => webCanonSet.has(String(canonOf(item))));
 
-    // Agrupar items del bot por número canónico y moneda, solo los que intersectan con lo resuelto por web
-    const cupNums = new Set();
-    const usdNums = new Set();
-    for (const item of botItems) {
-        const canon = String(canonOf(item));
-        if (!webCanonSet.has(canon)) continue; // solo los que intersectan con lo resuelto por web
-        const itemCup = item.cup !== undefined ? parseFloat(item.cup) : (item.currency === 'CUP' ? parseFloat(item.amount) : 0);
-        const itemUsd = item.usd !== undefined ? parseFloat(item.usd) : (item.currency === 'USD' ? parseFloat(item.amount) : 0);
-        if (itemCup > 0) cupNums.add(canon);
-        if (itemUsd > 0) usdNums.add(canon);
-    }
+    // Usar módulo compartido para agrupar por canon y moneda
+    const { cupNums, usdNums } = canonizeItemsForCrossResolution(filteredItems, betType);
 
     const sortNums = (nums) => [...nums].sort((a, b) => {
         const na = parseInt(a, 10);
@@ -2577,7 +2560,7 @@ async function placeBetAndConfirm(ctx, { uid, user, betType, playSessionId, rawT
 
     // Registrar canon resuelto por el bot para invalidación cruzada Web → Bot
     try {
-        const cbot = canonizeItemsSetBot(items || [], betType);
+        const cbot = canonizeItems(items || [], betType);
         if (cbot.size > 0) {
             global.resolvedBotCanon.set(Number(uid), { canonSet: cbot, betType, sessionId: playSessionId, lottery: session?.lottery || null, at: Date.now() });
             // Notificar al web para invalide su modal y muestre el monto admisible actualizado
@@ -3762,15 +3745,18 @@ bot.action('bet_override_accept', async (ctx) => {
     try {
         await ctx.answerCbQuery().catch(() => {});
         const uid = ctx.from.id;
-        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid);
+        const overrideCheck = ctx.session?.pendingBetOverride;
+        const modalLottery = overrideCheck?.lottery || '';
+        const modalBetType = overrideCheck?.betType || '';
+        const modalKey = getModalKey(modalLottery, modalBetType, uid);
+        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey);
         // Verificar intersección con resuelto desde web (ignorando entradas stale > 5 min)
         try {
-            const overrideCheck = ctx.session?.pendingBetOverride;
             if (overrideCheck) {
-                const c = canonizeItemsSetBot(overrideCheck.items, overrideCheck.betType);
+                const c = canonizeItems(overrideCheck.items, overrideCheck.betType);
                 const rw = global.resolvedWebCanon?.get(Number(uid));
                 const isStale = rw && (Date.now() - (rw.at || 0)) > 5 * 60 * 1000;
-                if (rw?.canonSet && !isStale && setsIntersectBot(c, rw.canonSet)
+                if (rw?.canonSet && !isStale && setsIntersect(c, rw.canonSet)
                     && rw.lottery === overrideCheck.lottery && rw.betType === overrideCheck.betType) {
                     try { global.resolvedWebCanon?.delete(Number(uid)); } catch (e) {}
                     try { delete ctx.session.pendingBetOverride; } catch (e) {}
@@ -3779,7 +3765,8 @@ bot.action('bet_override_accept', async (ctx) => {
                     try { delete ctx.session.lottery; } catch (e) {}
                     try { delete ctx.session.sessionId; } catch (e) {}
                     try { await ctx.deleteMessage(); } catch (e) {}
-                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid); } catch (e) {}
+                    const modalKey = getModalKey(overrideCheck.lottery, overrideCheck.betType, uid);
+                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey); } catch (e) {}
                     const msg = buildCrossResolvedMessage(overrideCheck.items, overrideCheck.betType, overrideCheck.exceedData, rw.canonSet);
                     await ctx.reply(msg, getMainKeyboard(ctx)).catch(() => {});
                     return;
@@ -3878,7 +3865,7 @@ bot.action('bet_override_accept', async (ctx) => {
                     lottery: lotteryVal,
                     exceedData: freshCheck.exceedData,
                     error: freshCheck.error,
-                    canon: Array.from(canonizeItemsSetBot(freshClamped.items, betType))
+                    canon: Array.from(canonizeItems(freshClamped.items, betType))
                 };
                 const admissibleLines = admissibleLinesForNumbers(freshClamped.items, betType, freshCheck.exceedData);
                 const isSingleOne = admissibleLines.length === 1
@@ -3894,13 +3881,14 @@ bot.action('bet_override_accept', async (ctx) => {
                 });
                 try {
                     if (bot.pendingLimitModals) {
-                        bot.pendingLimitModals.set(uid, {
+                        const modalKey = getModalKey(lotteryVal, betType, uid);
+                        bot.pendingLimitModals.set(modalKey, {
                             chatId: ctx.chat.id,
                             messageId: ctx.callbackQuery.message.message_id,
                             type: 'bet_override',
                             fromId: ctx.from.id,
                             at: Date.now(),
-                            canon: Array.from(canonizeItemsSetBot(freshClamped.items, betType)),
+                            canon: Array.from(canonizeItems(freshClamped.items, betType)),
                             betType,
                             sessionId,
                             lottery: lotteryVal
@@ -3960,15 +3948,18 @@ bot.action('bet_override_reject', async (ctx) => {
     try {
         await ctx.answerCbQuery().catch(() => {});
         const uid = ctx.from.id;
-        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid);
+        const overrideCheck = ctx.session?.pendingBetOverride;
+        const modalLottery = overrideCheck?.lottery || '';
+        const modalBetType = overrideCheck?.betType || '';
+        const modalKey = getModalKey(modalLottery, modalBetType, uid);
+        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey);
         // Verificar intersección con resuelto desde web (ignorando entradas stale > 5 min)
         try {
-            const overrideCheck = ctx.session?.pendingBetOverride;
             if (overrideCheck) {
-                const c = canonizeItemsSetBot(overrideCheck.items, overrideCheck.betType);
+                const c = canonizeItems(overrideCheck.items, overrideCheck.betType);
                 const rw = global.resolvedWebCanon?.get(Number(uid));
                 const isStale = rw && (Date.now() - (rw.at || 0)) > 5 * 60 * 1000;
-                if (rw?.canonSet && !isStale && setsIntersectBot(c, rw.canonSet)
+                if (rw?.canonSet && !isStale && setsIntersect(c, rw.canonSet)
                     && rw.lottery === overrideCheck.lottery && rw.betType === overrideCheck.betType) {
                     try { global.resolvedWebCanon?.delete(Number(uid)); } catch (e) {}
                     try { delete ctx.session.pendingBetOverride; } catch (e) {}
@@ -3977,7 +3968,8 @@ bot.action('bet_override_reject', async (ctx) => {
                     try { delete ctx.session.lottery; } catch (e) {}
                     try { delete ctx.session.sessionId; } catch (e) {}
                     try { await ctx.deleteMessage(); } catch (e) {}
-                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid); } catch (e) {}
+                    const modalKey = getModalKey(overrideCheck.lottery, overrideCheck.betType, uid);
+                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey); } catch (e) {}
                     const msg = buildCrossResolvedMessage(overrideCheck.items, overrideCheck.betType, overrideCheck.exceedData, rw.canonSet);
                     await ctx.reply(msg, getMainKeyboard(ctx)).catch(() => {});
                     return;
@@ -4062,15 +4054,18 @@ bot.action('bet_maxed_accept', async (ctx) => {
     try {
         await ctx.answerCbQuery().catch(() => {});
         const uid = ctx.from.id;
-        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid);
+        const pendingCheck = ctx.session?.pendingMaxedOverride;
+        const modalLottery = pendingCheck?.lottery || '';
+        const modalBetType = pendingCheck?.betType || '';
+        const modalKey = getModalKey(modalLottery, modalBetType, uid);
+        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey);
         // Verificar intersección con resuelto desde web (ignorando entradas stale > 5 min)
         try {
-            const pendingCheck = ctx.session?.pendingMaxedOverride;
             if (pendingCheck) {
-                const c = canonizeItemsSetBot(pendingCheck.items, pendingCheck.betType);
+                const c = canonizeItems(pendingCheck.items, pendingCheck.betType);
                 const rw = global.resolvedWebCanon?.get(Number(uid));
                 const isStale = rw && (Date.now() - (rw.at || 0)) > 5 * 60 * 1000;
-                if (rw?.canonSet && !isStale && setsIntersectBot(c, rw.canonSet)
+                if (rw?.canonSet && !isStale && setsIntersect(c, rw.canonSet)
                     && rw.lottery === pendingCheck.lottery && rw.betType === pendingCheck.betType) {
                     try { global.resolvedWebCanon?.delete(Number(uid)); } catch (e) {}
                     try { if (ctx.session) delete ctx.session.pendingMaxedOverride; } catch (e) {}
@@ -4079,7 +4074,8 @@ bot.action('bet_maxed_accept', async (ctx) => {
                     try { if (ctx.session) delete ctx.session.lottery; } catch (e) {}
                     try { if (ctx.session) delete ctx.session.sessionId; } catch (e) {}
                     try { await ctx.deleteMessage(); } catch (e) {}
-                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid); } catch (e) {}
+                    const modalKey = getModalKey(pendingCheck.lottery, pendingCheck.betType, uid);
+                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey); } catch (e) {}
                     const msg = buildCrossResolvedMessage(pendingCheck.items, pendingCheck.betType, pendingCheck.exceedData, rw.canonSet);
                     await ctx.reply(msg, getMainKeyboard(ctx)).catch(() => {});
                     return;
@@ -4183,15 +4179,18 @@ bot.action('bet_maxed_abort', async (ctx) => {
     try {
         await ctx.answerCbQuery().catch(() => {});
         const uid = ctx.from.id;
-        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid);
+        const pendingCheck = ctx.session?.pendingMaxedOverride;
+        const modalLottery = pendingCheck?.lottery || '';
+        const modalBetType = pendingCheck?.betType || '';
+        const modalKey = getModalKey(modalLottery, modalBetType, uid);
+        if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey);
         // Verificar intersección con resuelto desde web (ignorando entradas stale > 5 min)
         try {
-            const pendingCheck = ctx.session?.pendingMaxedOverride;
             if (pendingCheck) {
-                const c = canonizeItemsSetBot(pendingCheck.items, pendingCheck.betType);
+                const c = canonizeItems(pendingCheck.items, pendingCheck.betType);
                 const rw = global.resolvedWebCanon?.get(Number(uid));
                 const isStale = rw && (Date.now() - (rw.at || 0)) > 5 * 60 * 1000;
-                if (rw?.canonSet && !isStale && setsIntersectBot(c, rw.canonSet)
+                if (rw?.canonSet && !isStale && setsIntersect(c, rw.canonSet)
                     && rw.lottery === pendingCheck.lottery && rw.betType === pendingCheck.betType) {
                     try { global.resolvedWebCanon?.delete(Number(uid)); } catch (e) {}
                     try { if (ctx.session) delete ctx.session.pendingMaxedOverride; } catch (e) {}
@@ -4200,7 +4199,8 @@ bot.action('bet_maxed_abort', async (ctx) => {
                     try { if (ctx.session) delete ctx.session.lottery; } catch (e) {}
                     try { if (ctx.session) delete ctx.session.sessionId; } catch (e) {}
                     try { await ctx.deleteMessage(); } catch (e) {}
-                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(uid); } catch (e) {}
+                    const modalKey = getModalKey(pendingCheck.lottery, pendingCheck.betType, uid);
+                    try { if (bot.pendingLimitModals) bot.pendingLimitModals.delete(modalKey); } catch (e) {}
                     const msg = buildCrossResolvedMessage(pendingCheck.items, pendingCheck.betType, pendingCheck.exceedData, rw.canonSet);
                     await ctx.reply(msg, getMainKeyboard(ctx)).catch(() => {});
                     return;
@@ -5533,7 +5533,7 @@ async function processWinningNumber(sessionId, winningStr, ctx, photoUrl = null)
         .from('users')
         .select('telegram_id');
 
-    const botName = (await bot.telegram.getMe().catch(() => ({}))).first_name || 'La Bolita Cubana';
+    const botName = await getBotName();
     const publicHeader =
         `📢 <b>NÚMERO GANADOR PUBLICADO - ${escapeHTML(botName)} 🇨🇺</b>\n\n` +
         `🎰 ${regionMap[session.lottery]?.emoji || '🎰'} <b>${escapeHTML(session.lottery)}</b> - Turno <b>${escapeHTML(session.time_slot)}</b>\n` +
@@ -8060,7 +8060,7 @@ bot.on(message('text'), async (ctx) => {
                         sessionId: playSessionId,
                         lottery: session.lottery || null,
                         exceedData: limitCheck.exceedData,
-                        canon: Array.from(canonizeItemsSetBot(parsed.items, betType))
+                        canon: Array.from(canonizeItems(parsed.items, betType))
                     };
                     // Telegram dibuja los botones de izquierda a derecha: el
                     // "No" va a la izquierda y el "Sí, continuar" a la derecha.
@@ -8071,7 +8071,7 @@ bot.on(message('text'), async (ctx) => {
                         sessionId: playSessionId,
                         lottery: session.lottery || null,
                         exceedData: limitCheck.exceedData,
-                        canon: Array.from(canonizeItemsSetBot(parsed.items, betType))
+                        canon: Array.from(canonizeItems(parsed.items, betType))
                     };
                     const sentMaxed = await ctx.reply(maxedNoticeText(betType, maxedOverall, limitCheck.exceedData, { esEdicion: false }), {
                         reply_markup: Markup.inlineKeyboard([
@@ -8081,13 +8081,14 @@ bot.on(message('text'), async (ctx) => {
                     });
                     try {
                         if (bot.pendingLimitModals) {
-                            bot.pendingLimitModals.set(uid, {
+                            const modalKey = getModalKey(session.lottery || '', betType, uid);
+                            bot.pendingLimitModals.set(modalKey, {
                                 chatId: ctx.chat.id,
                                 messageId: sentMaxed.message_id,
                                 type: 'bet_maxed',
                                 fromId: ctx.from.id,
                                 at: Date.now(),
-                                canon: Array.from(canonizeItemsSetBot(parsed.items, betType)),
+                                canon: Array.from(canonizeItems(parsed.items, betType)),
                                 betType,
                                 sessionId: playSessionId,
                                 lottery: session.lottery || null
@@ -8107,7 +8108,7 @@ bot.on(message('text'), async (ctx) => {
                         lottery: session.lottery || null,
                         exceedData: limitCheck.exceedData,
                         error: limitCheck.error,
-                        canon: Array.from(canonizeItemsSetBot(parsed.items, betType))
+                        canon: Array.from(canonizeItems(parsed.items, betType))
                     };
                     const admissibleLines = admissibleLinesForNumbers(parsed.items, betType, limitCheck.exceedData);
                     // El pronombre se refiere a "el monto admisible" mostrado en la
@@ -8131,13 +8132,14 @@ bot.on(message('text'), async (ctx) => {
                     });
                     try {
                         if (bot.pendingLimitModals) {
-                            bot.pendingLimitModals.set(uid, {
+                            const modalKey = getModalKey(session.lottery || '', betType, uid);
+                            bot.pendingLimitModals.set(modalKey, {
                                 chatId: ctx.chat.id,
                                 messageId: sentOverride.message_id,
                                 type: 'bet_override',
                                 fromId: ctx.from.id,
                                 at: Date.now(),
-                                canon: Array.from(canonizeItemsSetBot(parsed.items, betType)),
+                                canon: Array.from(canonizeItems(parsed.items, betType)),
                                 betType,
                                 sessionId: playSessionId,
                                 lottery: session.lottery || null

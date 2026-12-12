@@ -14,6 +14,15 @@ const axios = require('axios');
 const cors = require('cors');
 const moment = require('moment-timezone');
 
+// ========== MÓDULO COMPARTIDO DE CANONIZACIÓN ==========
+const {
+    normalizeParleValue,
+    canonizeItems,
+    canonizeItemsWithCurrency,
+    canonizeItemsForCrossResolution,
+    setsIntersect
+} = require('./shared/canonization');
+
 // ========== IMPORTAR BOT DE TELEGRAM ==========
 let bot; 
 let botInfo = { username: 'bot', first_name: 'Bot' };
@@ -117,38 +126,6 @@ const regionMap = {
     'Nueva York': { key: 'newyork', emoji: '🗽' }
 };
 
-// ========== FUNCIONES AUXILIARES ==========
-
-function canonizeItemsSet(items = [], betType) {
-    const set = new Set();
-    try {
-        for (const it of items || []) {
-            if (!it) continue;
-            if (betType === 'parle') {
-                const v = (typeof normalizeParleValue === 'function' ? normalizeParleValue(it.numero) : it.numero);
-                if (v != null && String(v).trim()) {
-                    set.add(String(v).trim());
-                }
-                continue;
-            }
-            if (it.numero != null && String(it.numero).trim()) {
-                set.add(String(it.numero).trim());
-            }
-        }
-    } catch (e) {}
-    return set;
-}
-
-function setsIntersect(a, b) {
-    if (!a || !b) return false;
-    const small = a.size <= b.size ? a : b;
-    const large = a.size <= b.size ? b : a;
-    for (const x of small) {
-        if (large.has(x)) return true;
-    }
-    return false;
-}
-
 async function killBotPendingsByCanon(userId, canonSet, sessionId = null, betType = null, lottery = null) {
     try {
         const uidNum = Number(userId);
@@ -169,19 +146,23 @@ async function killBotPendingsByCanon(userId, canonSet, sessionId = null, betTyp
                         const entryCanon = entry?.canon ? new Set(entry.canon) : null;
                         if (!entryCanon || entryCanon.size === 0) continue;
                         if (setsIntersect(canonSet, entryCanon)) {
-                            // Editar mensaje
-                            try {
-                                if (botRef.telegram && entry.chatId && entry.messageId) {
-                                    await botRef.telegram.editMessageText(entry.chatId, entry.messageId, undefined, String.fromCharCode(10060) + ' Esta apuesta ya fue completada desde la Web-App.', { reply_markup: { inline_keyboard: [] } });
-                                }
-                            } catch (e) {}
-                            botRef.pendingLimitModals.delete(key);
+                            // Calcular números restantes en el modal del bot que NO están en canonSet de la web
+                            const remainingCanon = new Set([...entryCanon].filter(x => !canonSet.has(x)));
+
+                            if (remainingCanon.size === 0) {
+                                // TODOS los números fueron completados por web -> eliminar modal con mensaje
+                                await editMessageToCompleted(entry.chatId, entry.messageId, botRef);
+                                botRef.pendingLimitModals.delete(key);
+                            } else {
+                                // HAY números restantes -> ACTUALIZAR modal para mostrar solo los restantes
+                                await updateBotModalToRemaining(entry.chatId, entry.messageId, remainingCanon, entry, botRef, sessionId, uidNum, key);
+                            }
                         }
                     } catch (e) {}
                 }
             }
         } catch (e) {}
-        // Limpiar sesiones del bot
+        // Limpiar sesiones del bot (solo para números completados, no para los restantes)
         try {
             if (botRef.localSession && typeof botRef.localSession.getSession === 'function') {
                 // Intentar claves comunes
@@ -197,11 +178,11 @@ async function killBotPendingsByCanon(userId, canonSet, sessionId = null, betTyp
                             if (betType && sess.betType !== betType) continue;
                             let changed = false;
                             if (sess.pendingBetOverride) {
-                                const sc = sess.pendingBetOverride?.canon ? new Set(sess.pendingBetOverride.canon) : canonizeItemsSet(sess.pendingBetOverride.items, sess.pendingBetOverride.betType || betType);
+                                const sc = sess.pendingBetOverride?.canon ? new Set(sess.pendingBetOverride.canon) : canonizeItems(sess.pendingBetOverride.items, sess.pendingBetOverride.betType || betType);
                                 if (setsIntersect(canonSet, sc)) { delete sess.pendingBetOverride; changed = true; }
                             }
                             if (sess.pendingMaxedOverride) {
-                                const sc2 = sess.pendingMaxedOverride?.canon ? new Set(sess.pendingMaxedOverride.canon) : canonizeItemsSet(sess.pendingMaxedOverride.items, sess.pendingMaxedOverride.betType || betType);
+                                const sc2 = sess.pendingMaxedOverride?.canon ? new Set(sess.pendingMaxedOverride.canon) : canonizeItems(sess.pendingMaxedOverride.items, sess.pendingMaxedOverride.betType || betType);
                                 if (setsIntersect(canonSet, sc2)) { delete sess.pendingMaxedOverride; changed = true; }
                             }
                             if (changed && typeof botRef.localSession.saveSession === 'function') {
@@ -213,6 +194,124 @@ async function killBotPendingsByCanon(userId, canonSet, sessionId = null, betTyp
             }
         } catch (e) {}
     } catch (e) {}
+}
+
+// Edita el mensaje del modal a "completada desde la Web-App" y quita los botones
+async function editMessageToCompleted(chatId, messageId, botRef) {
+    try {
+        if (botRef.telegram && chatId && messageId) {
+            await botRef.telegram.editMessageText(chatId, messageId, undefined, String.fromCharCode(10060) + ' Esta apuesta ya fue completada desde la Web-App.', { reply_markup: { inline_keyboard: [] } });
+        }
+    } catch (e) {}
+}
+
+// Actualiza el modal del bot para mostrar solo los números restantes
+async function updateBotModalToRemaining(chatId, messageId, remainingCanon, entry, botRef, sessionId, uidNum, modalKey) {
+    try {
+        if (!botRef.localSession || typeof botRef.localSession.getSession !== 'function') return;
+        if (!sessionId) return;
+
+        // Buscar la sesión del usuario
+        const candidates = [sessionId + ':' + uidNum, uidNum + ':' + uidNum];
+        let sess = null;
+        let sessKey = null;
+        for (const cKey of candidates) {
+            try {
+                const s = botRef.localSession.getSession(cKey);
+                if (s) { sess = s; sessKey = cKey; break; }
+            } catch (e) {}
+        }
+        if (!sess) return;
+
+        // Determinar qué override usar según el tipo de modal
+        const isBetOverride = entry.type === 'bet_override';
+        const overrideKey = isBetOverride ? 'pendingBetOverride' : 'pendingMaxedOverride';
+        const override = sess[overrideKey];
+        if (!override) return;
+
+        // Filtrar items para mantener solo los números restantes
+        const betType = override.betType || entry.betType;
+        const filteredItems = override.items.filter(item => {
+            const num = betType === 'parle'
+                ? (typeof normalizeParleValue === 'function' ? normalizeParleValue(item.numero) : item.numero)
+                : item.numero;
+            return remainingCanon.has(String(num).trim());
+        });
+
+        if (filteredItems.length === 0) {
+            // No quedan items válidos, eliminar modal
+            await editMessageToCompleted(chatId, messageId, botRef);
+            botRef.pendingLimitModals.delete(modalKey);
+            delete sess[overrideKey];
+            if (typeof botRef.localSession.saveSession === 'function') {
+                await botRef.localSession.saveSession(sessKey, sess);
+            }
+            return;
+        }
+
+        // Actualizar el override en la sesión con los items filtrados
+        override.items = filteredItems;
+        override.canon = Array.from(remainingCanon);
+        if (typeof botRef.localSession.saveSession === 'function') {
+            await botRef.localSession.saveSession(sessKey, sess);
+        }
+
+        // Actualizar el canon en pendingLimitModals
+        entry.canon = Array.from(remainingCanon);
+
+        // Recalcular el texto del modal según el tipo
+        let newText = '';
+        if (isBetOverride) {
+            // Modal de recorte/omisión (bet_override)
+            const admissibleLines = admissibleLinesForNumbers(filteredItems, betType, override.exceedData);
+            const isSingleOne = admissibleLines.length === 1
+                && /:\s*1\.00 (CUP|USD)\.$/.test(admissibleLines[0]);
+            const question = isSingleOne ? '¿Deseas apostárselo?' : '¿Deseas apostárselos?';
+            const admissibleLine = admissibleLines.length > 0 ? `\n\n${admissibleLines.join('\n')}` : '';
+            newText = `${override.error}${admissibleLine}\n${question}`;
+        } else {
+            // Modal de números al máximo (bet_maxed)
+            const maxed = maxedExceeders(override.exceedData, null);
+            // Filtrar maxed para solo incluir números que están en remainingCanon
+            const filteredMaxed = {
+                cup: maxed.cup.filter(n => remainingCanon.has(String(n))),
+                usd: maxed.usd.filter(n => remainingCanon.has(String(n)))
+            };
+            const maxedText = maxedNoticeText(betType, filteredMaxed, override.exceedData, { esEdicion: false });
+            if (maxedText) {
+                newText = maxedText;
+            } else {
+                // Si no hay números maxed en los restantes, volver al flujo normal de límite
+                const admissibleLines = admissibleLinesForNumbers(filteredItems, betType, override.exceedData);
+                const isSingleOne = admissibleLines.length === 1
+                    && /:\s*1\.00 (CUP|USD)\.$/.test(admissibleLines[0]);
+                const question = isSingleOne ? '¿Deseas apostárselo?' : '¿Deseas apostárselos?';
+                const admissibleLine = admissibleLines.length > 0 ? `\n\n${admissibleLines.join('\n')}` : '';
+                newText = `${override.error}${admissibleLine}\n${question}`;
+            }
+        }
+
+        // Editar el mensaje en Telegram
+        if (botRef.telegram && chatId && messageId) {
+            const omitLabel = betType === 'centena' ? '❌ No, omitirla(s)' : '❌ No, omitirlo(s)';
+            const acceptLabel = isBetOverride ? '✅ Sí, apostar' : '✅ Sí, continuar';
+            const callbackReject = isBetOverride ? 'bet_override_reject' : 'bet_maxed_abort';
+            const callbackAccept = isBetOverride ? 'bet_override_accept' : 'bet_maxed_accept';
+            await botRef.telegram.editMessageText(chatId, messageId, undefined, newText, {
+                reply_markup: {
+                    inline_keyboard: [[
+                        { text: omitLabel, callback_data: callbackReject },
+                        { text: acceptLabel, callback_data: callbackAccept }
+                    ]]
+                }
+            });
+        }
+    } catch (e) {
+        console.error('[Backend] Error actualizando modal a números restantes:', e);
+        // En caso de error, fallback: eliminar modal con mensaje de completado
+        try { await editMessageToCompleted(chatId, messageId, botRef); } catch (e2) {}
+        try { botRef.pendingLimitModals.delete(modalKey); } catch (e2) {}
+    }
 }
 
 function isAdmin(userId) {
@@ -442,29 +541,19 @@ function getBotUsernameParam() {
     return 'bot';
 }
 
-// Garantiza que botInfo.first_name esté resuelto (vía getMe) antes de generar
-// un enlace de apuestas. Si ya se resolvió, no vuelve a llamar a la API.
-let botInfoResolved = false;
-let botInfoPromise = null;
+// Obtiene el nombre del bot vía getMe() cada vez (sin cache)
 async function ensureBotInfo() {
-    if (botInfoResolved) return botInfo;
-    if (!botInfoPromise) {
-        botInfoPromise = (async () => {
-            try {
-                if (bot && bot.telegram && typeof bot.telegram.getMe === 'function') {
-                    const info = await bot.telegram.getMe();
-                    if (info && info.first_name) {
-                        botInfo = info;
-                        botInfoResolved = true;
-                    }
-                }
-            } catch (e) {
-                console.error('Error resolviendo botInfo en ensureBotInfo:', e?.message || e);
+    try {
+        if (bot && bot.telegram && typeof bot.telegram.getMe === 'function') {
+            const info = await bot.telegram.getMe();
+            if (info && info.first_name) {
+                botInfo = info;
             }
-            return botInfo;
-        })();
+        }
+    } catch (e) {
+        console.error('[Backend] Error obteniendo nombre del bot via getMe():', e?.message || e);
     }
-    return botInfoPromise;
+    return botInfo || { first_name: '4pu3$t4$Qva®' };
 }
 
 async function buildSessionExportUrl(sessionId, download = false) {
@@ -1308,12 +1397,6 @@ function expandDTNumbers(token, betType) {
     }
 
     return [];
-}
-
-function normalizeParleValue(value) {
-    const match = String(value || '').trim().match(/^(\d{2})\s*x\s*(\d{2})$/i);
-    if (!match) return null;
-    return [match[1], match[2]].sort().join('x');
 }
 
 // Desglose unificado del número ganador de 7 dígitos.
@@ -3079,8 +3162,31 @@ const closeBotLimitModal = async (telegramUserId, ctx = {}) => {
         const botRef = botInst.default || botInst;
         const uidNum = Number(telegramUserId);
         if (!uidNum || !botRef || !botRef.telegram || !botRef.pendingLimitModals) return;
-        const pending = botRef.pendingLimitModals.get(uidNum);
-        if (!pending) return;
+
+        // Helper to generate composite key (must match bot.js getModalKey)
+        const getModalKey = (lottery, betType, uid) => `${lottery}:${betType}:${uid}`;
+
+        let pending = null;
+        let modalKey = null;
+
+        // If lottery and betType are provided, use composite key directly
+        if (ctx.lottery && ctx.betType) {
+            modalKey = getModalKey(ctx.lottery, ctx.betType, uidNum);
+            pending = botRef.pendingLimitModals.get(modalKey);
+        } else {
+            // Fallback: iterate to find matching entry for this user
+            for (const [key, entry] of botRef.pendingLimitModals.entries()) {
+                const entryUid = Number(entry?.fromId);
+                if (entryUid === uidNum) {
+                    pending = entry;
+                    modalKey = key;
+                    break;
+                }
+            }
+        }
+
+        if (!pending || !modalKey) return;
+
         // Match contextual: si hay evidencia de no-relación, no tocar el modal ajeno.
         if (!ctx.force) {
             const hasCtx = ctx.lottery || ctx.betType || ctx.canonSet;
@@ -3111,7 +3217,7 @@ const closeBotLimitModal = async (telegramUserId, ctx = {}) => {
                 }
             }
         } catch (e) {}
-        botRef.pendingLimitModals.delete(uidNum);
+        botRef.pendingLimitModals.delete(modalKey);
     } catch (e) {}
 };
 
@@ -3246,7 +3352,7 @@ app.post('/api/bets', async (req, res) => {
             const nothingToApply = (clampedNoop.totalCUP <= 0 && clampedNoop.totalUSD <= 0)
                 || betTotalsEqual(betTotalsByNum(clampedNoop.items, betType), betTotalsByNum(existingBet.items, betType));
             if (nothingToApply) {
-                try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                 return res.status(400).json({
                     error: maxedNoticeBlock(betType, maxedOverall, limitCheck.exceedData),
                     code: 'EDIT_NOTHING_TO_APPLY'
@@ -3289,7 +3395,7 @@ app.post('/api/bets', async (req, res) => {
                     // Red de seguridad: el atajo de arriba ya corta este caso
                     // antes de ofrecer el modal. Si aun así se llegara aquí, la
                     // apuesta NO se toca (aún no se reembolsó nada): solo avisar.
-                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                     return res.status(400).json({
                         error: maxedNoticeBlock(betType, maxedOverall, freshLimitCheck.exceedData),
                         code: 'EDIT_NOTHING_TO_APPLY'
@@ -3309,7 +3415,7 @@ app.post('/api/bets', async (req, res) => {
                     excludeBetId: betId || null
                 });
                 if (!limitCheckWeb.ok) {
-                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                     try { global.resolvedWebCanon?.delete(Number(userId)); } catch (e) {}
                     const nums = limitCheckWeb.exceeders || [];
                     const typeNoun = (betType === 'fijo' || betType === 'corridos') ? 'número' : (typeof formatBetTypeLabel === 'function' ? formatBetTypeLabel(betType).toLowerCase() : betType);
@@ -3358,7 +3464,7 @@ app.post('/api/bets', async (req, res) => {
                 let cweb;
                 try {
                     try { global.resolvedBotCanon?.delete(Number(userId)); } catch (e) {}
-                    cweb = canonizeItemsSet(parsed.items, betType);
+                    cweb = canonizeItems(parsed.items, betType);
                     if (cweb.size > 0) {
                         global.resolvedWebCanon.set(Number(userId), { canonSet: cweb, betType, sessionId, lottery, at: Date.now() });
                         await killBotPendingsByCanon(userId, cweb, sessionId, betType, lottery);
@@ -3368,7 +3474,7 @@ app.post('/api/bets', async (req, res) => {
             } else {
                 try {
                     try { global.resolvedBotCanon?.delete(Number(userId)); } catch (e) {}
-                    const cweb = canonizeItemsSet(parsed.items, betType);
+                    const cweb = canonizeItems(parsed.items, betType);
                     if (cweb.size > 0) {
                         global.resolvedWebCanon.set(Number(userId), { canonSet: cweb, betType, sessionId, lottery, at: Date.now() });
                         await killBotPendingsByCanon(userId, cweb, sessionId, betType, lottery);
@@ -3399,7 +3505,7 @@ app.post('/api/bets', async (req, res) => {
                 const fresh = admissibleStateFor(parsed.items, betType, freshLimitCheck.exceedData);
                 const clamped = fresh.clamped;
                 if (clamped.totalCUP <= 0 && clamped.totalUSD <= 0) {
-                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                     try { global.resolvedWebCanon?.delete(Number(userId)); } catch (e) {}
                     return res.status(400).json({ error: '❌ Después del recorte no queda monto válido en la jugada. La apuesta fue cancelada.' });
                 }
@@ -3415,7 +3521,7 @@ app.post('/api/bets', async (req, res) => {
                     excludeBetId: betId || null
                 });
                 if (!limitCheckWeb.ok) {
-                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                     try { global.resolvedWebCanon?.delete(Number(userId)); } catch (e) {}
                     const nums = limitCheckWeb.exceeders || [];
                     const typeNoun = (betType === 'fijo' || betType === 'corridos') ? 'número' : (typeof formatBetTypeLabel === 'function' ? formatBetTypeLabel(betType).toLowerCase() : betType);
@@ -3458,7 +3564,7 @@ app.post('/api/bets', async (req, res) => {
                 // Marcar resuelto desde web por intersección y matar pendings del bot
                 try {
                     try { global.resolvedBotCanon?.delete(Number(userId)); } catch (e) {}
-                    const cweb = canonizeItemsSet(parsed.items, betType);
+                    const cweb = canonizeItems(parsed.items, betType);
                     if (cweb.size > 0) {
                         global.resolvedWebCanon.set(Number(userId), { canonSet: cweb, betType, sessionId, lottery, at: Date.now() });
                         await killBotPendingsByCanon(userId, cweb, sessionId, betType, lottery);
@@ -3470,7 +3576,7 @@ app.post('/api/bets', async (req, res) => {
                 totalCUP = clamped.totalCUP;
                 totalUSD = clamped.totalUSD;
                 effectiveRawText = serializeItemsToText(parsed.items, betType);
-                try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
             } else if (req.body.omitLimitOverride === true) {
                 // Re-validar límites contra BD actual antes de omitir (evita usar
                 // otrosTotals obsoletos si el bot apostó mientras el modal de la web estaba abierto)
@@ -3483,7 +3589,7 @@ app.post('/api/bets', async (req, res) => {
                 // Marcar resuelto desde web por intersección
                 try {
                     try { global.resolvedBotCanon?.delete(Number(userId)); } catch (e) {}
-                    const cweb = canonizeItemsSet(parsed.items, betType);
+                    const cweb = canonizeItems(parsed.items, betType);
                     if (cweb.size > 0) {
                         global.resolvedWebCanon.set(Number(userId), { canonSet: cweb, betType, sessionId, lottery, at: Date.now() });
                         await killBotPendingsByCanon(userId, cweb, sessionId, betType, lottery);
@@ -3508,7 +3614,7 @@ app.post('/api/bets', async (req, res) => {
                     // aviso lo dice. Ocurre antes de tocar saldo y dentro de
                     // withUserBetLock, igual que el resto del flujo de edición.
                     if (betId && existingBet) {
-                        try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                        try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                         try { global.resolvedWebCanon?.delete(Number(userId)); } catch (e) {}
                         await cancelBetAndRefund(existingBet, user);
                         const updatedUser = await getOrCreateUser(parseInt(userId));
@@ -3522,7 +3628,7 @@ app.post('/api/bets', async (req, res) => {
                     }
                     // Apuesta nueva: nunca se descontó saldo, así que no hay nada
                     // que reembolsar y el aviso no lo menciona.
-                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                     try { global.resolvedWebCanon?.delete(Number(userId)); } catch (e) {}
                     return res.status(400).json({ error: `${cancelMsgBase}.` });
                 }
@@ -3538,7 +3644,7 @@ app.post('/api/bets', async (req, res) => {
                     excludeBetId: betId || null
                 });
                 if (!limitCheckWeb.ok) {
-                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItemsSet(parsed.items, betType) }); } catch (e) {}
+                    try { await closeBotLimitModal(userId, { lottery, betType, canonSet: canonizeItems(parsed.items, betType) }); } catch (e) {}
                     try { global.resolvedWebCanon?.delete(Number(userId)); } catch (e) {}
                     const nums = limitCheckWeb.exceeders || [];
                     const typeNoun = (betType === 'fijo' || betType === 'corridos') ? 'número' : (typeof formatBetTypeLabel === 'function' ? formatBetTypeLabel(betType).toLowerCase() : betType);
@@ -5527,7 +5633,8 @@ app.post('/api/admin/winning-numbers', requireAdmin, async (req, res) => {
     }
 
     const formattedBroadcast = cleanNumber.replace(/(\d{3})(\d{4})/, '$1 $2');
-    const botName = botInfo?.first_name || 'La Bolita Cubana';
+    await ensureBotInfo();
+    const botName = botInfo?.first_name || '4pu3$t4$Qva®';
     await broadcastToAllUsers(
         `📢 <b>NÚMERO GANADOR PUBLICADO - ${botName} 🇨🇺</b>\n\n` +
         `🎰 ${regionMap[session.lottery]?.emoji || '🎰'} <b>${session.lottery}</b> - Turno <b>${session.time_slot}</b>\n` +
