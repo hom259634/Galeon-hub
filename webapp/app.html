@@ -381,6 +381,49 @@
         .auto-switch input:checked + .auto-slider::before {
             transform: translateX(24px);
         }
+
+        /* Animación decorativa de caída de nieve */
+        body::before,
+        body::after {
+            content: "";
+            position: fixed;
+            inset: -100% 0 0 0;
+            pointer-events: none;
+            z-index: 900;
+            background-repeat: repeat;
+            will-change: transform;
+        }
+
+        body::before {
+            opacity: 0.75;
+            background-image:
+                radial-gradient(3px 3px at 40px 60px, #fff 98%, transparent),
+                radial-gradient(2px 2px at 120px 150px, rgba(255,255,255,.9) 98%, transparent),
+                radial-gradient(3px 3px at 200px 90px, rgba(220,240,255,.95) 98%, transparent),
+                radial-gradient(2px 2px at 280px 210px, #fff 98%, transparent);
+            background-size: 320px 260px;
+            animation: snowfall 12s linear infinite;
+        }
+
+        body::after {
+            opacity: 0.48;
+            background-image:
+                radial-gradient(2px 2px at 70px 100px, #fff 98%, transparent),
+                radial-gradient(3px 3px at 170px 40px, rgba(230,245,255,.9) 98%, transparent),
+                radial-gradient(2px 2px at 250px 180px, #fff 98%, transparent);
+            background-size: 360px 300px;
+            animation: snowfall 19s linear infinite;
+        }
+
+        @keyframes snowfall {
+            from { transform: translate3d(0, 0, 0); }
+            to   { transform: translate3d(35px, 100vh, 0); }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            body::before,
+            body::after { animation: none; }
+        }
     </style>
 </head>
 <body class="p-4 md:p-6">
